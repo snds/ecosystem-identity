@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "doc": "The same three commands as .github/workflows/ci.yml, for running them on your own machine. Change both files together. GitHub still runs all of them.",
+  "checks": [
+    {
+      "id": "rust-fmt",
+      "run": ["cargo", "fmt", "--all", "--", "--check"],
+      "requires": ["cargo"]
+    },
+    {
+      "id": "rust-clippy",
+      "run": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+      "requires": ["cargo"]
+    },
+    {
+      "id": "rust-test",
+      "run": ["cargo", "test"],
+      "requires": ["cargo"],
+      "timeout_s": 1800
+    }
+  ]
+}
