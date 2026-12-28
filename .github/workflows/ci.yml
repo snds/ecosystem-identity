@@ -12,7 +12,8 @@ jobs:
       # cancel the others.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # ARM Linux is the one the owner's machines can match. ubuntu-latest keeps x64 tested.
+        os: [ubuntu-latest, ubuntu-26.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -36,7 +37,7 @@ jobs:
       statuses: read
     strategy:
       matrix:
-        os: [macos, windows]
+        os: [macos, windows, linux]
     steps:
       - id: ask
         uses: snds/app-updates/.github/actions/local-ci-gate@09eb5499504c948d765f8af38710be0752ef8aed # main
