@@ -37,7 +37,7 @@ jobs:
       covered: ${{ steps.ask.outputs.covered }}
     steps:
       - id: ask
-        uses: snds/app-updates/.github/actions/local-ci-gate@03a3ad6aeb54c1ca4a20394d39290736ec2f2824
+        uses: snds/app-updates/.github/actions/local-ci-gate@0086ddff8b843e4c46e2b6c28e2521503feaeffc # main
         with:
           os: linux
           claim-wait: 120
@@ -73,7 +73,7 @@ jobs:
         os: [macos, windows, linux]
     steps:
       - id: ask
-        uses: snds/app-updates/.github/actions/local-ci-gate@09eb5499504c948d765f8af38710be0752ef8aed # main
+        uses: snds/app-updates/.github/actions/local-ci-gate@0086ddff8b843e4c46e2b6c28e2521503feaeffc # main
         with:
           os: ${{ matrix.os }}
       - env:
