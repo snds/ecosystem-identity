@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "doc": "The same three commands as .github/workflows/ci.yml, for running them on your own machine. Change both files together. GitHub still runs all of them.",
+  "doc": "The same three commands as .github/workflows/ci.yml, for running them on your own machine. Change both files together. GitHub skips its ARM Linux job when one of those machines passed; it runs all the others.",
   "checks": [
     {
       "id": "rust-fmt",

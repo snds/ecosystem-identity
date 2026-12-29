@@ -12,8 +12,8 @@ jobs:
       # cancel the others.
       fail-fast: false
       matrix:
-        # ARM Linux is the one the owner's machines can match. ubuntu-latest keeps x64 tested.
-        os: [ubuntu-latest, ubuntu-26.04-arm, macos-latest, windows-latest]
+        # ARM Linux has its own job below. ubuntu-latest keeps x64 tested.
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -27,10 +27,42 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  # Reports whether one of the owner's machines passed the same checks, to compare with the jobs
-  # above. It skips nothing. It runs last, so the machine has time to finish.
+  # Gives the owner's machines two minutes to take the ARM Linux checks, then waits for the result.
+  gate-linux-arm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      statuses: read
+    outputs:
+      covered: ${{ steps.ask.outputs.covered }}
+    steps:
+      - id: ask
+        uses: snds/app-updates/.github/actions/local-ci-gate@03a3ad6aeb54c1ca4a20394d39290736ec2f2824
+        with:
+          os: linux
+          claim-wait: 120
+
+  # The same checks on GitHub, when no machine passed them. `!cancelled()` keeps a broken gate from
+  # skipping the tests.
+  verify-linux-arm:
+    needs: gate-linux-arm
+    if: ${{ !cancelled() && needs.gate-linux-arm.outputs.covered != 'true' }}
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  # Reports whether one of the owner's machines passed the same checks. It skips nothing.
   local-result:
-    needs: verify
+    needs: [verify, gate-linux-arm]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
