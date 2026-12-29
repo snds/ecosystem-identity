@@ -41,6 +41,7 @@ jobs:
         with:
           os: linux
           claim-wait: 120
+          finish-wait: 900 # seconds after the claim; then GitHub runs the job
 
   # The same checks on GitHub, when no machine passed them. `!cancelled()` keeps a broken gate from
   # skipping the tests.
