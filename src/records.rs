@@ -656,7 +656,9 @@ pub trait Record: Serialize + DeserializeOwned + Clone {
     /// Signs the record in place.
     fn sign(&mut self, key: &SigningKey) -> Result<()> {
         let bytes = self.signed_bytes()?;
-        self.set_sig(key.sign(&bytes).to_bytes().to_vec());
+        // Signing leaves the expanded key and the nonce in its frames.
+        let sig = crate::secret_stack::run(|| key.sign(&bytes).to_bytes());
+        self.set_sig(sig.to_vec());
         Ok(())
     }
 

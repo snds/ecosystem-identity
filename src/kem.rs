@@ -13,10 +13,12 @@ use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::{Deserialize, Serialize};
 use x_wing::{Decapsulate, Decapsulator, Encapsulate, KeyExport};
+use zeroize::Zeroizing;
 
 use crate::kdf::hkdf_sha512;
 use crate::keys::{random_32, random_bytes};
 use crate::memlock::PageLock;
+use crate::secret_stack::run_deep;
 use crate::{Error, Result};
 
 /// Which key-encapsulation scheme a receiving key uses.
@@ -168,12 +170,8 @@ fn x25519_shared(
     Ok(SharedSecret::new(out))
 }
 
-impl Kem for X25519Kem {
-    fn alg(&self) -> KemAlg {
-        KemAlg::X25519
-    }
-
-    fn keypair(&self, seed: [u8; 32]) -> Result<(KemSecretKey, KemPublicKey)> {
+impl X25519Kem {
+    fn keypair_here(seed: [u8; 32]) -> Result<(KemSecretKey, KemPublicKey)> {
         let secret = x25519_dalek::StaticSecret::from(seed);
         let public = x25519_dalek::PublicKey::from(&secret);
         Ok((
@@ -185,7 +183,7 @@ impl Kem for X25519Kem {
         ))
     }
 
-    fn encapsulate(&self, public: &KemPublicKey) -> Result<(Vec<u8>, SharedSecret)> {
+    fn encapsulate_here(public: &KemPublicKey) -> Result<(Vec<u8>, SharedSecret)> {
         check(KemAlg::X25519, public.alg)?;
         let their: [u8; 32] = public
             .bytes
@@ -207,7 +205,7 @@ impl Kem for X25519Kem {
         Ok((ephemeral_pub.to_bytes().to_vec(), shared))
     }
 
-    fn decapsulate(&self, secret: &KemSecretKey, ciphertext: &[u8]) -> Result<SharedSecret> {
+    fn decapsulate_here(secret: &KemSecretKey, ciphertext: &[u8]) -> Result<SharedSecret> {
         check(KemAlg::X25519, secret.alg)?;
         let ephemeral: [u8; 32] = ciphertext
             .try_into()
@@ -225,15 +223,32 @@ impl Kem for X25519Kem {
     }
 }
 
-/// Hybrid X25519 + ML-KEM-768 through X-Wing.
-pub struct HybridKem;
-
-impl Kem for HybridKem {
+/// Every operation runs on the secret stack: each one rebuilds the private
+/// half, or makes the shared secret, by value.
+impl Kem for X25519Kem {
     fn alg(&self) -> KemAlg {
-        KemAlg::X25519MlKem768
+        KemAlg::X25519
     }
 
     fn keypair(&self, seed: [u8; 32]) -> Result<(KemSecretKey, KemPublicKey)> {
+        let seed = Zeroizing::new(seed);
+        run_deep(|| Self::keypair_here(*seed))
+    }
+
+    fn encapsulate(&self, public: &KemPublicKey) -> Result<(Vec<u8>, SharedSecret)> {
+        run_deep(|| Self::encapsulate_here(public))
+    }
+
+    fn decapsulate(&self, secret: &KemSecretKey, ciphertext: &[u8]) -> Result<SharedSecret> {
+        run_deep(|| Self::decapsulate_here(secret, ciphertext))
+    }
+}
+
+/// Hybrid X25519 + ML-KEM-768 through X-Wing.
+pub struct HybridKem;
+
+impl HybridKem {
+    fn keypair_here(seed: [u8; 32]) -> Result<(KemSecretKey, KemPublicKey)> {
         let dk = x_wing::DecapsulationKey::from(seed);
         let public = dk.encapsulation_key().to_bytes().to_vec();
         Ok((
@@ -245,7 +260,7 @@ impl Kem for HybridKem {
         ))
     }
 
-    fn encapsulate(&self, public: &KemPublicKey) -> Result<(Vec<u8>, SharedSecret)> {
+    fn encapsulate_here(public: &KemPublicKey) -> Result<(Vec<u8>, SharedSecret)> {
         check(KemAlg::X25519MlKem768, public.alg)?;
         let ek = x_wing::EncapsulationKey::try_from(public.bytes.as_slice())
             .map_err(|_| Error::Invalid("the hybrid public key didn't parse".into()))?;
@@ -253,13 +268,34 @@ impl Kem for HybridKem {
         Ok((ct.to_vec(), SharedSecret::new(ss.into())))
     }
 
-    fn decapsulate(&self, secret: &KemSecretKey, ciphertext: &[u8]) -> Result<SharedSecret> {
+    fn decapsulate_here(secret: &KemSecretKey, ciphertext: &[u8]) -> Result<SharedSecret> {
         check(KemAlg::X25519MlKem768, secret.alg)?;
         let dk = x_wing::DecapsulationKey::from(*secret.seed.expose_secret());
         let ss = dk
             .decapsulate_slice(ciphertext)
             .map_err(|_| Error::Invalid("a hybrid ciphertext is 1120 bytes".into()))?;
         Ok(SharedSecret::new(ss.into()))
+    }
+}
+
+/// Every operation runs on the secret stack: each one rebuilds the private
+/// half, or makes the shared secret, by value.
+impl Kem for HybridKem {
+    fn alg(&self) -> KemAlg {
+        KemAlg::X25519MlKem768
+    }
+
+    fn keypair(&self, seed: [u8; 32]) -> Result<(KemSecretKey, KemPublicKey)> {
+        let seed = Zeroizing::new(seed);
+        run_deep(|| Self::keypair_here(*seed))
+    }
+
+    fn encapsulate(&self, public: &KemPublicKey) -> Result<(Vec<u8>, SharedSecret)> {
+        run_deep(|| Self::encapsulate_here(public))
+    }
+
+    fn decapsulate(&self, secret: &KemSecretKey, ciphertext: &[u8]) -> Result<SharedSecret> {
+        run_deep(|| Self::decapsulate_here(secret, ciphertext))
     }
 }
 

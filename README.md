@@ -18,7 +18,8 @@ A person remembers **one master password** and keeps **one recovery kit**. Every
 | `attach` | `create`, `attach`, `open_or_create`, `recover_with_kit`, `recover_with_account`, personas, app keys, `adopt` |
 | `kit` | Recovery kit: Secret Key + recovery code, Crockford base32 |
 | `handshake` | Same-device enrolment between two ecosystem apps: transport and verifier traits, commit-then-reveal, six-digit code, Unix-socket transport (Linux, macOS) and named-pipe transport (Windows), peer checked by process identity on all three |
-| `memlock` | Every secret key type on pages locked out of swap (`mlock` / `VirtualLock`), counted per page; refusals counted in `memlock::report()`, never fatal |
+| `memlock` | Every secret key type on pages locked out of swap (`mlock` / `VirtualLock`), counted per page; refusals counted in `memlock::report()`, never fatal. On Windows it raises the process's own working-set minimum before it counts a refusal |
+| `secret_stack` | Where keys built by value are built: a locked, guarded stack that is wiped after each call. Apps can run their own key work on it |
 | `auth`, `keystore` | OPAQUE and platform-keystore traits; file keystore for desktop and CI; hardware backends declared |
 | `schema/` | JSON Schema for every record; a test fails when stale |
 
@@ -44,7 +45,7 @@ Tests run with the `insecure-test-kdf` feature through the crate's self dev-depe
 
 ## Provenance
 
-Built first inside [`snds/Mailbird`](https://github.com/snds/Mailbird) (`crates/identity`, PRs #44 and #46, ADR-0049 and ADR-0050) per Lockdown decision D12, and extracted here on 2026-10-16. The two ADRs are carried in `docs/decisions/` as 0001 and 0002; 0003 is the Windows handshake and the locked key types.
+Built first inside [`snds/Mailbird`](https://github.com/snds/Mailbird) (`crates/identity`, PRs #44 and #46, ADR-0049 and ADR-0050) per Lockdown decision D12, and extracted here on 2026-10-16. The two ADRs are carried in `docs/decisions/` as 0001 and 0002; 0003 is the Windows handshake and the locked key types; 0004 is the secret stack and room for locks on Windows.
 
 ## Licence
 

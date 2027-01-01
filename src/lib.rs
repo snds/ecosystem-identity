@@ -16,6 +16,8 @@
 //! - [`kit`] — the recovery kit's text and the key it rebuilds
 //! - [`memlock`] — the key types' pages locked out of swap, and the count
 //!   of locks the system refused ([`memlock::report`])
+//! - [`secret_stack`] — where keys built by value are built: a locked stack
+//!   of its own, wiped after each call
 //! - [`keystore`] — the device's own keys, behind [`DeviceKeystore`]
 //! - [`auth`] — account login, behind [`AccountAuth`] (OPAQUE later; a local stub now)
 //! - [`schema`] — JSON Schema for every record
@@ -36,9 +38,10 @@ pub mod kit;
 pub mod memlock;
 pub mod records;
 pub mod schema;
+pub mod secret_stack;
 pub mod store;
 
-pub use attach::{AccountCredentials, Attach, Backup, Identity, signing_key};
+pub use attach::{AccountCredentials, Attach, Backup, Identity, locked_signing_key, signing_key};
 pub use auth::{AccountAuth, ExportKey, LocalStubAuth};
 /// The Ed25519 implementation records are signed with, so callers can name its types.
 pub use ed25519_dalek;

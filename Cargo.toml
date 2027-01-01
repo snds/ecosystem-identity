@@ -36,6 +36,10 @@ serde_json = "1.0"
 # Peer credentials on the handshake socket (SO_PEERCRED / getpeereid), the
 # caller's uid, and mlock for the key types (memlock).
 libc = "0.2"
+# The secret stack (src/secret_stack.rs): the stack-switching core of
+# `stacker`, which rustc uses. Lockdown already ships and has vetted it
+# (D666). Windows uses fibers instead.
+psm = "0.1.32"
 
 [target.'cfg(windows)'.dependencies]
 # Raw Win32 for the handshake's named pipe (overlapped I/O, the client's

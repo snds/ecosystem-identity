@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AccountAuth;
 use crate::kdf;
-use crate::kem::{self, DEFAULT_KEM, KemSecretKey};
+use crate::kem::{self, DEFAULT_KEM, KemAlg, KemPublicKey, KemSecretKey};
 use crate::keys::{self, AppDataKey, CrownJewelKey, Irk, PersonaKey, SymmetricKey};
 use crate::keystore::DeviceKeystore;
 use crate::kit::RecoveryKit;
@@ -23,6 +23,7 @@ use crate::records::{
     Consent, Device, EnrolledBy, Id, KeyEnvelope, KeyRef, KeyRefKind, Persona, PersonaKind,
     Profile, Purpose, RECORD_V, Record, RecoveryState, Timestamp,
 };
+use crate::secret_stack;
 use crate::store::{Contents, FORMAT, FORMAT_MAJOR, Head, Probe, Store};
 use crate::{Error, Result};
 
@@ -33,7 +34,22 @@ pub const FIRST_PERSONA_LABEL: &str = "Personal";
 
 /// The Identity Signing Key that `irk` derives. Holding the IRK is holding
 /// the ISK; this is how a manager that has just attached signs the profile.
+///
+/// It is derived on the secret stack, but what comes back is a bare key on
+/// the caller's stack. Prefer [`locked_signing_key`], or call this inside
+/// [`secret_stack::run`] and box the key there.
 pub fn signing_key(irk: &Irk) -> Result<SigningKey> {
+    secret_stack::run(|| derive_signing_key(irk))
+}
+
+/// [`signing_key`] on the heap, on a page locked out of swap, with no copy
+/// left on any stack.
+pub fn locked_signing_key(irk: &Irk) -> Result<Locked<SigningKey>> {
+    secret_stack::run(|| derive_signing_key(irk).map(Locked::new))
+}
+
+/// Built by value: call it only on the secret stack.
+fn derive_signing_key(irk: &Irk) -> Result<SigningKey> {
     let seed = kdf::subkey(irk.expose(), ISK_INFO)?;
     Ok(SigningKey::from_bytes(&seed))
 }
@@ -44,6 +60,15 @@ pub fn persona_kem_seed(pk: &PersonaKey, persona_id: Id) -> Result<[u8; 32]> {
     let mut info = PERSONA_KEM_INFO.to_vec();
     info.extend_from_slice(persona_id.as_bytes());
     Ok(*kdf::subkey(pk.expose(), &info)?)
+}
+
+/// A persona's receiving key pair, derived and expanded on the secret stack.
+fn persona_kem_keypair(
+    alg: KemAlg,
+    pk: &PersonaKey,
+    persona_id: Id,
+) -> Result<(KemSecretKey, KemPublicKey)> {
+    secret_stack::run_deep(|| kem::kem(alg).keypair(persona_kem_seed(pk, persona_id)?))
 }
 
 /// What attaching to a root found.
@@ -139,7 +164,7 @@ impl Identity {
         store.init()?;
         let irk = Irk::generate()?;
         let irk_id = Id::new();
-        let isk = signing_key(&irk)?;
+        let isk = locked_signing_key(&irk)?;
         let profile_id = Id::new();
         let now = Timestamp::now();
 
@@ -166,7 +191,7 @@ impl Identity {
             contents: Contents::default(),
             head: Head::new(0, [0; 32]),
             irk,
-            isk: Locked::new(isk),
+            isk,
             device_id: keystore.device_id(),
             app: app.to_string(),
         };
@@ -227,7 +252,7 @@ impl Identity {
             &unlock,
             &keys::aad(profile.profile_id, None, envelope.key_id, Purpose::Irk),
         )?;
-        let isk = signing_key(&irk)?;
+        let isk = locked_signing_key(&irk)?;
         if isk.verifying_key().to_bytes() != profile.isk_pub {
             return Err(Error::BadSignature(
                 "profile (its signing key isn't the one this root key derives)".into(),
@@ -238,7 +263,7 @@ impl Identity {
             contents: loaded.contents,
             head: loaded.head,
             irk,
-            isk: Locked::new(isk),
+            isk,
             device_id: keystore.device_id(),
             app: app.to_string(),
         })))
@@ -366,7 +391,7 @@ impl Identity {
         if backup.format != FORMAT {
             return Err(Error::FormatUnknown(backup.format.clone()));
         }
-        let isk = signing_key(&irk)?;
+        let isk = locked_signing_key(&irk)?;
         let verifying = isk.verifying_key();
         if verifying.to_bytes() != backup.profile.isk_pub {
             return Err(Error::KitRejected);
@@ -399,7 +424,7 @@ impl Identity {
             contents,
             head: Head::new(0, [0; 32]),
             irk,
-            isk: Locked::new(isk),
+            isk,
             device_id: keystore.device_id(),
             app: app.to_string(),
         };
@@ -586,7 +611,7 @@ impl Identity {
     pub fn persona_kem_secret(&self, persona_id: Id) -> Result<KemSecretKey> {
         let pk = self.persona_key(persona_id)?;
         let alg = self.persona(persona_id)?.kem_pub.alg;
-        Ok(kem::kem(alg).keypair(persona_kem_seed(&pk, persona_id)?)?.0)
+        Ok(persona_kem_keypair(alg, &pk, persona_id)?.0)
     }
 
     /// Wraps `app`'s data key under a persona and returns its key id. The
@@ -734,7 +759,7 @@ impl Identity {
         let loaded = store.load()?;
         check_against_remembered(&granted, &loaded)?;
         let profile = loaded.contents.profile()?.clone();
-        let isk = signing_key(&irk)?;
+        let isk = locked_signing_key(&irk)?;
         if isk.verifying_key().to_bytes() != profile.isk_pub {
             return Err(Error::BadSignature(
                 "profile (the root key handed over doesn't derive its signing key)".into(),
@@ -758,7 +783,7 @@ impl Identity {
             contents: loaded.contents,
             head: loaded.head,
             irk,
-            isk: Locked::new(isk),
+            isk,
             device_id: keystore.device_id(),
             app: app.to_string(),
         };
@@ -852,7 +877,7 @@ impl Identity {
         let profile_id = self.profile().profile_id;
         let persona_id = Id::new();
         let pk = PersonaKey::generate()?;
-        let (_, kem_pub) = kem::kem(DEFAULT_KEM).keypair(persona_kem_seed(&pk, persona_id)?)?;
+        let (_, kem_pub) = persona_kem_keypair(DEFAULT_KEM, &pk, persona_id)?;
         let identity_key_ref = KeyRef::new(KeyRefKind::Irk, irk_id);
         let mut envelope = keys::wrap(
             pk.expose(),
@@ -960,4 +985,30 @@ fn check_against_remembered(remembered: &Head, loaded: &crate::store::Loaded) ->
         });
     }
     remembered.check_kdf_not_lowered(&loaded.contents.profile()?.kdf)
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use crate::secret_stack::testing::{holds, last_depth, pinned, unwiped, wipe};
+
+    #[test]
+    fn deriving_the_signing_key_leaves_nothing_behind() {
+        let irk = Irk::from_bytes([0x3c; 32]);
+        let seed = *kdf::subkey(irk.expose(), ISK_INFO).unwrap();
+        pinned(|| {
+            let locked = locked_signing_key(&irk).unwrap();
+            assert!(last_depth() > 0, "it ran on the secret stack");
+            assert_eq!(locked.to_bytes(), seed);
+            assert_eq!(holds(&seed), Some(false));
+            assert_eq!(signing_key(&irk).unwrap().to_bytes(), seed);
+            assert_eq!(holds(&seed), Some(false));
+            // The control: with the wipe off the copy is there.
+            let _ = unwiped(|| locked_signing_key(&irk));
+            if cfg!(debug_assertions) {
+                assert_eq!(holds(&seed), Some(true));
+            }
+            wipe();
+        });
+    }
 }

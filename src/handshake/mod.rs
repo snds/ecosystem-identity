@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
-use crate::attach::{Identity, signing_key};
+use crate::attach::{Identity, locked_signing_key};
 use crate::keys::{self, Irk, SymmetricKey, random_32};
 use crate::keystore::DeviceKeystore;
 use crate::records::{
@@ -633,7 +633,7 @@ impl<'a> Requester<'a> {
             &self.keystore.kem_secret()?,
             &keys::aad(profile.profile_id, None, envelope.key_id, Purpose::Irk),
         )?;
-        if signing_key(&irk)?.verifying_key() != isk_pub {
+        if locked_signing_key(&irk)?.verifying_key() != isk_pub {
             return Err(Error::BadSignature(
                 "profile (the root key handed over doesn't derive its signing key)".into(),
             ));

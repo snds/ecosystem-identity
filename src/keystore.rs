@@ -17,6 +17,7 @@ use crate::kem::{self, DEFAULT_KEM, KemAlg, KemPublicKey, KemSecretKey};
 use crate::keys::{DeviceUnlockKey, SymmetricKey, random_32};
 use crate::memlock::Locked;
 use crate::records::{Id, Platform, Timestamp};
+use crate::secret_stack;
 use crate::{Error, Result};
 
 /// What the identity needs from a device.
@@ -95,7 +96,9 @@ impl Drop for DeviceKeyFile {
 ///
 /// In memory the three seeds sit on the heap, on a page locked out of swap
 /// while the keystore is open ([`crate::memlock`]), and are wiped when it
-/// is dropped.
+/// is dropped. Reading or writing the file, and every key rebuilt from a
+/// seed, happens on the secret stack ([`crate::secret_stack`]), so no copy
+/// stays behind on the caller's stack.
 pub struct FileKeystore {
     path: PathBuf,
     keys: Locked<DeviceKeyFile>,
@@ -105,6 +108,17 @@ pub struct FileKeystore {
 impl FileKeystore {
     /// Opens the keystore file, or creates it with fresh keys.
     pub fn open_or_create(path: &Path) -> Result<Self> {
+        let keys = secret_stack::run_deep(|| Self::read_or_create(path))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            keys,
+            platform: Platform::current(),
+        })
+    }
+
+    /// The key file's contents, already on their locked page. Called on the
+    /// secret stack: decoding builds the seeds by value first.
+    fn read_or_create(path: &Path) -> Result<Locked<DeviceKeyFile>> {
         let keys = if path.exists() {
             let bytes = zeroize::Zeroizing::new(std::fs::read(path)?);
             let keys: DeviceKeyFile = crate::cbor::from_slice(&bytes)?;
@@ -132,11 +146,7 @@ impl FileKeystore {
             crate::store::write_private(path, &bytes)?;
             keys
         };
-        Ok(Self {
-            path: path.to_path_buf(),
-            keys: Locked::new(keys),
-            platform: Platform::current(),
-        })
+        Ok(Locked::new(keys))
     }
 
     /// Where the file lives.
@@ -149,6 +159,7 @@ impl FileKeystore {
         self.keys.is_locked()
     }
 
+    /// Built by value: call it only inside [`secret_stack::run`].
     fn signing_key(&self) -> SigningKey {
         SigningKey::from_bytes(&self.keys.signing_seed)
     }
@@ -175,29 +186,32 @@ impl DeviceKeystore for FileKeystore {
     }
 
     fn device_pub(&self) -> [u8; 32] {
-        self.signing_key().verifying_key().to_bytes()
+        secret_stack::run(|| self.signing_key().verifying_key().to_bytes())
     }
 
     fn sign(&self, message: &[u8]) -> Result<[u8; 64]> {
-        Ok(self.signing_key().sign(message).to_bytes())
+        Ok(secret_stack::run(|| {
+            self.signing_key().sign(message).to_bytes()
+        }))
     }
 
     fn kem_pub(&self) -> KemPublicKey {
         // The seed was generated for this algorithm, so expanding it cannot fail.
-        kem::kem(self.keys.kem_alg)
-            .keypair(self.keys.kem_seed)
-            .map(|(_, public)| public)
-            .unwrap_or(KemPublicKey {
-                alg: self.keys.kem_alg,
-                bytes: Vec::new(),
-            })
+        secret_stack::run_deep(|| {
+            kem::kem(self.keys.kem_alg)
+                .keypair(self.keys.kem_seed)
+                .map(|(_, public)| public)
+        })
+        .unwrap_or(KemPublicKey {
+            alg: self.keys.kem_alg,
+            bytes: Vec::new(),
+        })
     }
 
     fn kem_secret(&self) -> Result<KemSecretKey> {
-        Ok(KemSecretKey::from_seed(
-            self.keys.kem_alg,
-            self.keys.kem_seed,
-        ))
+        Ok(secret_stack::run(|| {
+            KemSecretKey::from_seed(self.keys.kem_alg, self.keys.kem_seed)
+        }))
     }
 
     fn attestation(&self) -> Option<Vec<u8>> {
@@ -205,7 +219,9 @@ impl DeviceKeystore for FileKeystore {
     }
 
     fn unlock(&self) -> Result<DeviceUnlockKey> {
-        Ok(DeviceUnlockKey::from_bytes(self.keys.unlock_key))
+        Ok(secret_stack::run(|| {
+            DeviceUnlockKey::from_bytes(self.keys.unlock_key)
+        }))
     }
 }
 
@@ -265,5 +281,64 @@ impl TpmKeystore {
         Err(Error::Keystore(
             "the TPM backend isn't built yet; use FileKeystore until it is".into(),
         ))
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use crate::secret_stack::testing::{holds, last_depth, pinned, unwiped, wipe};
+
+    /// Each call on the keystore leaves its seed on the secret stack when
+    /// the wipe is off (so that is where the copies are), and nowhere on it
+    /// when the wipe is on.
+    #[test]
+    fn no_call_leaves_a_seed_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let ks = FileKeystore::open_or_create(&path).unwrap();
+        // Signing hashes the seed in place and works on what it expands to,
+        // so the expanded key's second half is the copy to look for.
+        let expanded = <sha2::Sha512 as sha2::Digest>::digest(ks.keys.signing_seed);
+        let signing: [u8; 32] = expanded[32..].try_into().unwrap();
+        let kem = ks.keys.kem_seed;
+        let unlock = ks.keys.unlock_key;
+        let message = b"enrol me";
+        let signature = ks.sign(message).unwrap();
+        type Call<'a> = (&'a str, &'a [u8; 32], &'a dyn Fn());
+        let calls: [Call; 6] = [
+            ("open", &unlock, &|| {
+                drop(FileKeystore::open_or_create(&path).unwrap())
+            }),
+            ("sign", &signing, &|| {
+                assert_eq!(ks.sign(message).unwrap(), signature);
+            }),
+            ("device_pub", &signing, &|| {
+                let key = ed25519_dalek::VerifyingKey::from_bytes(&ks.device_pub()).unwrap();
+                key.verify_strict(message, &signature.into()).unwrap();
+            }),
+            ("kem_pub", &kem, &|| assert!(!ks.kem_pub().bytes.is_empty())),
+            ("kem_secret", &kem, &|| {
+                assert_eq!(ks.kem_secret().unwrap().seed(), &kem);
+            }),
+            ("unlock", &unlock, &|| {
+                assert_eq!(ks.unlock().unwrap().expose(), &unlock);
+            }),
+        ];
+        pinned(|| {
+            for (name, secret, call) in calls {
+                call();
+                assert!(last_depth() > 0, "{name} ran on the secret stack");
+                assert_eq!(holds(secret), Some(false), "{name} left its seed");
+                unwiped(call);
+                // The control: with the wipe off the copy is there. Debug
+                // builds only, since the optimizer may drop a copy; and not
+                // `device_pub`, whose key wipes itself whole.
+                if cfg!(debug_assertions) && name != "device_pub" {
+                    assert_eq!(holds(secret), Some(true), "{name}: the control finds it");
+                }
+                wipe();
+            }
+        });
     }
 }
