@@ -19,16 +19,25 @@
 //! the secret works as before: it is still wiped on drop, it may just reach
 //! swap. A refusal is never an error and never a panic.
 //!
+//! **Windows makes room first.** `VirtualLock` lets a process lock about as
+//! many pages as its minimum working set holds, about 42 by default. When
+//! the system refuses a page for that reason, this module raises the
+//! process's own minimum by what the lock still needs (within
+//! `WORKING_SET_BOUND`) and asks once more; only a second refusal is
+//! counted. The room is given back as locks are released (decision 0004;
+//! Lockdown D676). Elsewhere nothing changes.
+//!
 //! On drop a secret is wiped first and its pages are unlocked after, so the
 //! bytes are never on an unlocked page while they still hold the secret.
 //!
 //! What this does not reach:
 //!
-//! - Values that live for one call on the stack: the 32-byte outputs of
-//!   [`crate::kdf::stretch`] and [`crate::kdf::subkey`] before they become a
-//!   typed key, the expanded hybrid decapsulation key inside one
-//!   decapsulation, and the Ed25519 key a [`crate::FileKeystore`] rebuilds
-//!   for one signature. Each is wiped by its own type on drop.
+//! - Values that live for one call on the stack. Keys rebuilt by value
+//!   (Ed25519 signing, the KEM, the key file) are built on a locked stack
+//!   that is wiped after the call ([`crate::secret_stack`]). The 32-byte
+//!   outputs of [`crate::kdf::stretch`] and [`crate::kdf::subkey`], and a
+//!   key just unwrapped, still pass over the caller's stack before they
+//!   become a typed key.
 //! - Argon2id's working memory (64 MiB at the desktop floor), which is far
 //!   above the usual lock limit; the `argon2` crate wipes it.
 //! - Copies the allocator or a move made before a value became one of these
@@ -137,7 +146,9 @@ impl PageLock {
         for page in first..=last {
             let n = pages.get(&page).copied().unwrap_or(0);
             if n == 0 {
-                if !os::lock(page * size, size) {
+                // What this call may still need, for Windows to make room.
+                let want = (last - page + 1).saturating_mul(size);
+                if !os::lock(page * size, size, want) {
                     // Undo what this call took, so no page is counted twice.
                     for p in taken {
                         release(&mut pages, p, size);
@@ -169,8 +180,22 @@ fn release(pages: &mut BTreeMap<usize, u32>, page: usize, size: usize) {
             pages.remove(&page);
             os::unlock(page * size, size);
             UNLOCKED_EVER.fetch_add(1, Ordering::Relaxed);
+            os::settle(pages.len().saturating_mul(size));
         }
     }
+}
+
+/// The most room this module adds on Windows above the process's own
+/// minimum working set: 32 MiB. A lock that needs more is refused and
+/// counted.
+#[cfg(windows)]
+pub const WORKING_SET_BOUND: usize = os::BOUND;
+
+/// The working-set room this module has added on Windows now, in bytes (0
+/// until a lock first needs it).
+#[cfg(windows)]
+pub fn working_set_room() -> usize {
+    os::room()
 }
 
 impl Drop for PageLock {
@@ -260,7 +285,7 @@ mod os {
         if n > 0 { n as usize } else { 4096 }
     }
 
-    pub fn lock(addr: usize, len: usize) -> bool {
+    pub fn lock(addr: usize, len: usize, _want: usize) -> bool {
         // SAFETY: mlock only changes how the kernel pages this range; the
         // range is a whole page a live allocation of the caller sits on.
         unsafe { libc::mlock(addr as *const libc::c_void, len) == 0 }
@@ -273,12 +298,39 @@ mod os {
             libc::munlock(addr as *const libc::c_void, len);
         }
     }
+
+    pub fn settle(_held: usize) {}
 }
 
 #[cfg(windows)]
 mod os {
-    use windows_sys::Win32::System::Memory::{VirtualLock, VirtualUnlock};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_PRIVILEGE_NOT_HELD, ERROR_WORKING_SET_QUOTA, GetLastError, HANDLE, LUID,
+    };
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_INC_WORKING_SET_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, VirtualLock, VirtualUnlock,
+    };
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// The most room added above the process's own minimum working set.
+    pub const BOUND: usize = 32 * 1024 * 1024;
+    /// What each raise adds beyond what the lock needs, so a run of small
+    /// locks raises the limits once, not once a page.
+    const STEP: usize = 256 * 1024;
+
+    /// Room added so far. Written only under the page table's lock.
+    static ROOM: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn room() -> usize {
+        ROOM.load(Ordering::Relaxed)
+    }
 
     pub fn page_size() -> usize {
         // SAFETY: GetSystemInfo fills the struct it is given and reads nothing.
@@ -289,17 +341,127 @@ mod os {
         }
     }
 
-    pub fn lock(addr: usize, len: usize) -> bool {
+    /// Locks one page. `want` is what the caller may still lock, this page
+    /// included: when the working set is full, room for all of it is made at
+    /// once, and the page is asked for once more.
+    pub fn lock(addr: usize, len: usize, want: usize) -> bool {
+        try_lock(addr, len)
+            || (last_error() == ERROR_WORKING_SET_QUOTA && make_room(want) && try_lock(addr, len))
+    }
+
+    fn try_lock(addr: usize, len: usize) -> bool {
         // SAFETY: VirtualLock only pins into the working set the committed
         // page a live allocation of the caller sits on.
         unsafe { VirtualLock(addr as *const core::ffi::c_void, len) != 0 }
     }
 
     pub fn unlock(addr: usize, len: usize) {
-        // SAFETY: as `lock`.
+        // SAFETY: as `try_lock`.
         unsafe {
             VirtualUnlock(addr as *const core::ffi::c_void, len);
         }
+    }
+
+    /// Raises the minimum by `want` and a step more. `false` when that
+    /// would pass the bound or the system said no.
+    fn make_room(want: usize) -> bool {
+        let room = room();
+        if want > BOUND.saturating_sub(room) {
+            return false;
+        }
+        set(want.saturating_add(STEP).min(BOUND - room) as isize)
+    }
+
+    /// Gives room back once it is two steps more than `held`, the bytes
+    /// still locked, and a step together need. The gap stops a key made and
+    /// dropped in a loop from changing the limits each time.
+    pub fn settle(held: usize) {
+        let keep = held.saturating_add(STEP);
+        let room = room();
+        if room > keep.saturating_add(2 * STEP) {
+            set(-((room - keep) as isize));
+        }
+    }
+
+    /// Moves the minimum by `by` bytes from where it is now, and the maximum
+    /// with it, so the gap between them stays. It reads the
+    /// limits each time, so a change something else made is kept.
+    fn set(by: isize) -> bool {
+        let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+        // SAFETY: fills the three values for this process (a pseudo-handle
+        // with every right).
+        let read = unsafe {
+            GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags)
+        };
+        if read == 0 {
+            return false;
+        }
+        // Lowering never takes more than is there; the system refuses a
+        // minimum below its own floor and the room then stays as it was.
+        let (min, max) = (min.saturating_add_signed(by), max.saturating_add_signed(by));
+        let ok = apply(min, max)
+            || (last_error() == ERROR_PRIVILEGE_NOT_HELD && enable_privilege() && apply(min, max));
+        if ok {
+            ROOM.store(room().saturating_add_signed(by), Ordering::Relaxed);
+        }
+        ok
+    }
+
+    fn apply(min: usize, max: usize) -> bool {
+        // SAFETY: sets this process's own limits; flags 0 keeps its
+        // enforcement (soft, unless something else made it hard) as it is.
+        unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, 0) != 0 }
+    }
+
+    fn last_error() -> u32 {
+        // SAFETY: reads this thread's last error code.
+        unsafe { GetLastError() }
+    }
+
+    /// Enables `SeIncreaseWorkingSetPrivilege` in this process's token, which
+    /// every user holds by default. Answers whether it is enabled now.
+    fn enable_privilege() -> bool {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: opens this process's own token for adjusting privileges.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) }
+            == 0
+        {
+            return false;
+        }
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: looks a privilege's name up on this computer; fills `luid`.
+        let found =
+            unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_INC_WORKING_SET_NAME, &mut luid) }
+                != 0;
+        let enabled = found && {
+            let new = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: reads `new`; no previous state asked for. It succeeds
+            // with ERROR_NOT_ALL_ASSIGNED when the token lacks the privilege,
+            // so the last error is checked too.
+            let ok = unsafe {
+                AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &new,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } != 0;
+            ok && last_error() == 0
+        };
+        // SAFETY: the token this function opened.
+        unsafe { CloseHandle(token) };
+        enabled
     }
 }
 
@@ -309,11 +471,13 @@ mod os {
         65_536
     }
 
-    pub fn lock(_addr: usize, _len: usize) -> bool {
+    pub fn lock(_addr: usize, _len: usize, _want: usize) -> bool {
         false
     }
 
     pub fn unlock(_addr: usize, _len: usize) {}
+
+    pub fn settle(_held: usize) {}
 }
 
 #[cfg(test)]
