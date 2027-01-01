@@ -67,6 +67,9 @@ serde_json = "1.0"
 # crate's own tests turn it on through the self dev-dependency below; never
 # enable it in an app.
 insecure-test-kdf = []
+# Lets a test leave the secret stack unwiped, to prove that it looks in the
+# right place (secret_stack::testing::unwiped). Never enable it in an app.
+insecure-test-unwiped = []
 
 [dev-dependencies.ecosystem-identity]
 path = "."

@@ -106,9 +106,10 @@ thread_local! {
     #[cfg(any(unix, windows))]
     static MINE: std::cell::RefCell<[Option<os::Stack>; 2]> =
         const { std::cell::RefCell::new([None, None]) };
-    /// Set by `testing::unwiped`, in this crate's own tests only: leave the
-    /// block as the call left it. No other build has the switch.
-    #[cfg(test)]
+    /// Set by `testing::unwiped`, in tests only (the feature
+    /// `insecure-test-unwiped`): leave the block as the call left it. No
+    /// other build has the switch.
+    #[cfg(any(test, feature = "insecure-test-unwiped"))]
     static SKIP_WIPE: Cell<bool> = const { Cell::new(false) };
     /// How deep this thread's last call on a block reached.
     static LAST: Cell<usize> = const { Cell::new(0) };
@@ -299,7 +300,7 @@ unsafe fn measure_and_wipe(low: usize, high: usize, top: usize) {
     let from = low + first;
     LAST.with(|l| l.set(top - from));
     DEEPEST.fetch_max(top - from, Ordering::Relaxed);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "insecure-test-unwiped"))]
     if SKIP_WIPE.with(Cell::get) {
         return;
     }
@@ -750,10 +751,10 @@ mod os {
 
 /// For tests (here and in the crates that wrap their keys): look into a
 /// block between calls, and measure how deep a call reached. Nothing here
-/// can turn the wipe off: the control that does (`unwiped`) exists only in
-/// this crate's own test build.
+/// can turn the wipe off in an app: the control that does (`unwiped`) exists
+/// only in this crate's tests and under `insecure-test-unwiped`.
 pub mod testing {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "insecure-test-unwiped"))]
     use super::SKIP_WIPE;
     use super::{Cell, LAST, PIN};
 
@@ -797,9 +798,9 @@ pub mod testing {
 
     /// Runs `f` with every call on this thread leaving its block as the
     /// call left it: the control a wipe test compares against. Call
-    /// [`wipe`] after looking. This crate's tests only.
-    #[cfg(test)]
-    pub(crate) fn unwiped<R>(f: impl FnOnce() -> R) -> R {
+    /// [`wipe`] after looking. Tests only.
+    #[cfg(any(test, feature = "insecure-test-unwiped"))]
+    pub fn unwiped<R>(f: impl FnOnce() -> R) -> R {
         SKIP_WIPE.with(|s| s.set(true));
         let out = f();
         SKIP_WIPE.with(|s| s.set(false));

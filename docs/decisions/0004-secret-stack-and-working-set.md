@@ -37,7 +37,7 @@ Windows lets a process lock about 42 pages by default. When `VirtualLock` fails 
 
 ## API
 
-Additive: the `secret_stack` module, `locked_signing_key`, and on Windows `memlock::{WORKING_SET_BOUND, working_set_room}`. No signature, record, stored format or wire message changed. One new dependency, `psm` 0.1.32 (MIT OR Apache-2.0, Unix only), which Lockdown already ships and vetted (D666). It compiles a small assembly file, so a Unix build needs a C compiler.
+Additive: the `secret_stack` module, `locked_signing_key`, and on Windows `memlock::{WORKING_SET_BOUND, working_set_room}`. The feature `insecure-test-unwiped` lets a test switch the wipe off, so an app's own wipe tests can keep their control; like `insecure-test-kdf`, no app may enable it. No signature, record, stored format or wire message changed. One new dependency, `psm` 0.1.32 (MIT OR Apache-2.0, Unix only), which Lockdown already ships and vetted (D666). It compiles a small assembly file, so a Unix build needs a C compiler.
 
 ## Not covered
 
